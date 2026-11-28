@@ -9,9 +9,13 @@ function encode(oldText, newText, first, endOld, endNew) {
   const a = new Int32Array(endOld - first + 1);
   const b = new Int32Array(endNew - first + 1);
   const ids = new Map();
+  // An ID's position is one-based. Zero means absent and -1 means repeated.
+  const oldPositions = new Int32Array(a.length);
+  const newPositions = new Int32Array(a.length);
   for (let i = first; i < endOld; i++) {
+    const x = i - first;
     if (i === oldText.bare) {
-      a[i - first] = -3;
+      a[x] = -3;
       continue;
     }
     const token = oldText.tokens[i];
@@ -19,20 +23,29 @@ function encode(oldText, newText, first, endOld, endNew) {
     if (id === undefined) {
       id = ids.size + 1;
       ids.set(token, id);
+      oldPositions[id] = x + 1;
+    } else {
+      oldPositions[id] = -1;
     }
-    a[i - first] = id;
+    a[x] = id;
   }
   for (let j = first; j < endNew; j++) {
+    const y = j - first;
     const token = newText.tokens[j];
-    b[j - first] = j === newText.bare
-      ? (oldText.bare >= first && oldText.tokens[oldText.bare] === token ? -3 : 0)
-      : (ids.get(token) ?? 0);
+    if (j === newText.bare) {
+      b[y] = oldText.bare >= first && oldText.tokens[oldText.bare] === token ? -3 : 0;
+      continue;
+    }
+    const id = ids.get(token);
+    if (id === undefined) continue;
+    b[y] = id;
+    newPositions[id] = newPositions[id] === 0 ? y + 1 : -1;
   }
   // Distinct sentinels stop the equality scan at either end. ID zero
   // appears only on the new side and means no match in the old text.
   a[a.length - 1] = -1;
   b[b.length - 1] = -2;
-  return { a, b, idCount: ids.size };
+  return { a, b, oldPositions, newPositions };
 }
 
 function gapCost(a, b, x, y, endX, endY) {
@@ -86,18 +99,9 @@ function gapCost(a, b, x, y, endX, endY) {
 
 // A monotone chain of unique matches gives a feasible path and an edit budget.
 // The budget bounds the search diagonals without prescribing any match.
-function editBudget(a, b, n, m, idCount) {
-  const oldPositions = new Int32Array(idCount + 1);
-  const newPositions = new Int32Array(idCount + 1);
-  for (let x = 0; x < n; x++) {
-    const id = a[x];
-    if (id > 0) oldPositions[id] = oldPositions[id] === 0 ? x + 1 : -1;
-  }
-  for (let y = 0; y < m; y++) {
-    const id = b[y];
-    if (id > 0) newPositions[id] = newPositions[id] === 0 ? y + 1 : -1;
-  }
+function editBudget(a, b, n, m, oldPositions, newPositions) {
   const tails = new Int32Array(Math.min(n, m));
+  const tailPositions = new Int32Array(tails.length);
   const previous = new Int32Array(n);
   let size = 0;
   for (let x = 0; x < n; x++) {
@@ -106,14 +110,15 @@ function editBudget(a, b, n, m, idCount) {
     const y = newPositions[id];
     let low = 0;
     let high = size;
-    if (size > 0 && newPositions[a[tails[size - 1]]] < y) low = size;
+    if (size > 0 && tailPositions[size - 1] < y) low = size;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if (newPositions[a[tails[mid]]] < y) low = mid + 1;
+      if (tailPositions[mid] < y) low = mid + 1;
       else high = mid;
     }
     previous[x] = low === 0 ? -1 : tails[low - 1];
     tails[low] = x;
+    tailPositions[low] = y;
     if (low === size) size++;
   }
   let cost = 0;
@@ -149,6 +154,79 @@ function forcedEdits(tokens, counterpart, minOffset, maxOffset) {
   return counts;
 }
 
+function projectReversed(tokens, forced, sentinel) {
+  const n = tokens.length - 1;
+  const reduced = new Int32Array(n - forced[0] + 1);
+  let end = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    if (forced[i] === forced[i + 1]) reduced[end++] = tokens[i];
+  }
+  reduced[end] = sentinel;
+  return reduced;
+}
+
+// Remove provably forced edits and compute a reverse reachability frontier
+// in the smaller problem. Every feasible full path projects to a feasible
+// path here. The reverse frontier is only a lower bound on suffix cost;
+// the original forward search still chooses every edit in the result.
+function reverseReachability(a, b, mustDelete, mustInsert, budget) {
+  const forced = mustDelete[0] + mustInsert[0];
+  const reducedBudget = budget - forced;
+  const n = a.length - 1 - mustDelete[0];
+  const m = b.length - 1 - mustInsert[0];
+  const goal = n - m;
+  const maxDelete = (reducedBudget + goal) / 2;
+  const maxInsert = (reducedBudget - goal) / 2;
+  const slots = (maxDelete + 1) * (maxInsert + 1);
+  if (a.length < 257 || b.length < 257 || forced * 3 < budget || slots > 1_800_000) return null;
+
+  const old = projectReversed(a, mustDelete, -1);
+  const neu = projectReversed(b, mustInsert, -2);
+  const Position = n < 65535 ? Uint16Array : Uint32Array;
+  // A flat row stores x + 1 for each diagonal and a zero at each edge.
+  // The zeros cover the adjacent diagonals and the two-wave carry.
+  const reachable = new Position(slots + (reducedBudget + 1) * 2);
+  const lowAt = new Int32Array(reducedBudget + 1);
+  const highAt = new Int32Array(reducedBudget + 1);
+  const startAt = new Int32Array(reducedBudget + 1);
+  let begin = 0;
+  while (old[begin] === neu[begin]) begin++;
+  reachable[1] = begin + 1;
+  startAt[0] = 1;
+
+  let next = 3;
+  for (let d = 1; d <= reducedBudget; d++) {
+    const remaining = reducedBudget - d;
+    const low = Math.max(-d, goal - remaining);
+    const high = Math.min(d, goal + remaining);
+    lowAt[d] = low;
+    highAt[d] = high;
+    startAt[d] = ++next;
+    let parent = startAt[d - 1] + (low - 1 - lowAt[d - 1]) / 2;
+    let carry = d >= 2 ? startAt[d - 2] + (low - lowAt[d - 2]) / 2 : 0;
+    for (let k = low; k <= high; k += 2, parent++, carry++) {
+      const left = reachable[parent];
+      const right = reachable[parent + 1];
+      // A point already reached with two fewer edits remains possible.
+      const earlier = d >= 2 ? reachable[carry] : 0;
+      const candidate = Math.max(left || -1, right - 1, earlier - 1);
+      // At an edge, shortening the opposite prefix costs at most one
+      // edit. The clipped point still fits the reverse wave's budget.
+      let x = Math.min(candidate, n, m + k);
+      if (x >= 0) {
+        let y = x - k;
+        while (old[x] === neu[y]) {
+          x++;
+          y++;
+        }
+      }
+      reachable[next++] = x + 1;
+    }
+    next++;
+  }
+  return { reachable, lowAt, highAt, startAt };
+}
+
 function search(a, b, guide) {
   const n = a.length - 1;
   const m = b.length - 1;
@@ -159,6 +237,11 @@ function search(a, b, guide) {
   const maxInsert = (budget - goal) / 2;
   const mustDelete = forcedEdits(a, newPositions, -maxDelete, maxInsert);
   const mustInsert = forcedEdits(b, oldPositions, -maxInsert, maxDelete);
+  const reverse = reverseReachability(a, b, mustDelete, mustInsert, budget);
+  const reachable = reverse?.reachable;
+  const lowAt = reverse?.lowAt;
+  const highAt = reverse?.highAt;
+  const startAt = reverse?.startAt;
   const TraceRow = n < 65535 ? Uint16Array : Uint32Array;
 
   // Each row stores x + 1 on its diagonals. Zero denotes an absent path;
@@ -190,7 +273,21 @@ function search(a, b, guide) {
       let y = x - k;
       // A matching step cannot reduce these counts: the lines counted
       // here have no partner on any diagonal allowed by the budget.
-      if (x < 0 || mustDelete[x] > deletionsLeft || mustInsert[y] > insertionsLeft) continue;
+      if (x < 0) continue;
+      const forcedDelete = mustDelete[x];
+      const forcedInsert = mustInsert[y];
+      if (forcedDelete > deletionsLeft || forcedInsert > insertionsLeft) continue;
+      if (reachable) {
+        // Prune only when even the projected suffix exceeds the budget.
+        // A farther endpoint on this diagonal cannot worsen suffix distance.
+        const reducedRemaining = remaining - forcedDelete - forcedInsert;
+        const oldSuffix = n - x - forcedDelete;
+        const newSuffix = m - y - forcedInsert;
+        const reverseDiagonal = oldSuffix - newSuffix;
+        const lowReverse = lowAt[reducedRemaining];
+        if (reverseDiagonal < lowReverse || reverseDiagonal > highAt[reducedRemaining]) continue;
+        if (reachable[startAt[reducedRemaining] + ((reverseDiagonal - lowReverse) >>> 1)] <= oldSuffix) continue;
+      }
       while (a[x] === b[y]) {
         x++;
         y++;
@@ -314,6 +411,7 @@ export function run(input) {
   if (!encoded.b.subarray(0, middleNew).some(id => id !== 0)) {
     return render(oldText, newText, replacement, first);
   }
-  const guide = editBudget(encoded.a, encoded.b, middleOld, middleNew, encoded.idCount);
+  const { oldPositions, newPositions } = encoded;
+  const guide = editBudget(encoded.a, encoded.b, middleOld, middleNew, oldPositions, newPositions);
   return render(oldText, newText, search(encoded.a, encoded.b, guide), first);
 }
