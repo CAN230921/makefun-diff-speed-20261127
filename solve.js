@@ -29,6 +29,9 @@ function encode(oldText, newText, first, endOld, endNew) {
     }
     a[x] = id;
   }
+  // Reuse an ID only when the expected old line matches exactly.
+  let oldGuess = first;
+  const oldLimit = oldText.bare < 0 ? endOld : Math.min(endOld, oldText.bare);
   for (let j = first; j < endNew; j++) {
     const y = j - first;
     const token = newText.tokens[j];
@@ -36,8 +39,15 @@ function encode(oldText, newText, first, endOld, endNew) {
       b[y] = oldText.bare >= first && oldText.tokens[oldText.bare] === token ? -3 : 0;
       continue;
     }
-    const id = ids.get(token);
-    if (id === undefined) continue;
+    let id;
+    if (oldGuess < oldLimit && oldText.tokens[oldGuess] === token) {
+      id = a[oldGuess - first];
+      oldGuess++;
+    } else {
+      id = ids.get(token);
+      if (id === undefined) continue;
+      if (oldPositions[id] > 0) oldGuess = first + oldPositions[id];
+    }
     b[y] = id;
     newPositions[id] = newPositions[id] === 0 ? y + 1 : -1;
   }
@@ -195,49 +205,58 @@ function reverseReachability(a, b, mustDelete, mustInsert, budget) {
   startAt[0] = 1;
 
   let next = 3;
-  for (let d = 1; d <= reducedBudget; d++) {
+  let distance = begin === n && n === m ? 0 : reducedBudget;
+  for (let d = 1; d <= distance; d++) {
     const remaining = reducedBudget - d;
     const low = Math.max(-d, goal - remaining);
     const high = Math.min(d, goal + remaining);
     lowAt[d] = low;
     highAt[d] = high;
     startAt[d] = ++next;
-    let parent = startAt[d - 1] + (low - 1 - lowAt[d - 1]) / 2;
-    let carry = d >= 2 ? startAt[d - 2] + (low - lowAt[d - 2]) / 2 : 0;
+    let parent = startAt[d - 1] + ((low - 1 - lowAt[d - 1]) >> 1);
+    // At depth one, only the last two untouched cells are read as carry.
+    let carry = d >= 2 ? startAt[d - 2] + ((low - lowAt[d - 2]) >> 1) : reachable.length - 2;
+    let left = reachable[parent];
     for (let k = low; k <= high; k += 2, parent++, carry++) {
-      const left = reachable[parent];
       const right = reachable[parent + 1];
-      // A point already reached with two fewer edits remains possible.
-      const earlier = d >= 2 ? reachable[carry] : 0;
-      const candidate = Math.max(left || -1, right - 1, earlier - 1);
-      // At an edge, shortening the opposite prefix costs at most one
-      // edit. The clipped point still fits the reverse wave's budget.
-      let x = Math.min(candidate, n, m + k);
-      if (x >= 0) {
-        let y = x - k;
-        while (old[x] === neu[y]) {
-          x++;
-          y++;
-        }
+      let x = left;
+      if (right > x + 1) x = right - 1;
+      const earlier = reachable[carry];
+      if (earlier > x + 1) x = earlier - 1;
+      if (x < k) x = k;
+      if (x > n) x = n;
+      const boundY = m + k;
+      if (x > boundY) x = boundY;
+      let y = x - k;
+      while (old[x] === neu[y]) {
+        x++;
+        y++;
       }
       reachable[next++] = x + 1;
+      left = right;
+    }
+    if (goal >= low && goal <= high && reachable[startAt[d] + ((goal - low) >>> 1)] === n + 1) {
+      distance = d;
     }
     next++;
   }
-  return { reachable, lowAt, highAt, startAt };
+  return { reachable, lowAt, highAt, startAt, distance: distance + forced };
 }
 
 function search(a, b, guide) {
   const n = a.length - 1;
   const m = b.length - 1;
   const goal = n - m;
-  const { budget, oldPositions, newPositions } = guide;
+  const { budget: upperBudget, oldPositions, newPositions } = guide;
   // No path of this length can spend more edits of either kind.
-  const maxDelete = (budget + goal) / 2;
-  const maxInsert = (budget - goal) / 2;
+  const maxDelete = (upperBudget + goal) / 2;
+  const maxInsert = (upperBudget - goal) / 2;
   const mustDelete = forcedEdits(a, newPositions, -maxDelete, maxInsert);
   const mustInsert = forcedEdits(b, oldPositions, -maxInsert, maxDelete);
-  const reverse = reverseReachability(a, b, mustDelete, mustInsert, budget);
+  const reverse = reverseReachability(a, b, mustDelete, mustInsert, upperBudget);
+  // Every optimum must delete the forced lines. Conversely an optimum
+  // in the projection expands into a full script by restoring those edits.
+  const budget = reverse?.distance ?? upperBudget;
   const reachable = reverse?.reachable;
   const lowAt = reverse?.lowAt;
   const highAt = reverse?.highAt;
@@ -246,27 +265,36 @@ function search(a, b, guide) {
 
   // Each row stores x + 1 on its diagonals. Zero denotes an absent path;
   // one zero pad on each end covers both neighbors of the next wave.
-  let previous = new TraceRow(3);
-  previous[1] = 1;
-  const trace = [previous];
-  const starts = [0];
+  const cellsMax = ((budget + goal) / 2 + 1) * ((budget - goal) / 2 + 1) + 2 * (budget + 1);
+  let trace = new TraceRow(Math.min(cellsMax, Math.max(1024, 12 * (budget + 1))));
+  const starts = new Int32Array(budget + 1);
+  const lows = new Int32Array(budget + 1);
+  trace[1] = 1;
+  starts[0] = 1;
+  let next = 3;
   let previousLow = 0;
   let previousHigh = 0;
   for (let d = 1; d <= budget; d++) {
     const remaining = budget - d;
     const low = Math.max(previousLow - 1, goal - remaining);
     const high = Math.min(previousHigh + 1, goal + remaining);
-    const row = new TraceRow((high - low) / 2 + 3);
-    let parent = (low - starts[d - 1] + 1) / 2;
-    trace.push(row);
-    starts.push(low);
+    const after = next + ((high - low) >> 1) + 3;
+    if (after > trace.length) {
+      const grown = new TraceRow(Math.min(cellsMax, Math.max(after, 2 * trace.length)));
+      grown.set(trace);
+      trace = grown;
+    }
+    let parent = starts[d - 1] + ((low - lows[d - 1] - 1) >> 1);
+    const start = next + 1;
+    starts[d] = start;
+    lows[d] = low;
     let deletionsLeft = (remaining + goal - low) / 2;
     let insertionsLeft = remaining - deletionsLeft;
     let nextLow = high + 2;
     let nextHigh = low - 2;
-    for (let k = low, i = 1; k <= high; k += 2, i++, parent++, deletionsLeft--, insertionsLeft++) {
-      const left = previous[parent];
-      const right = previous[parent + 1];
+    for (let k = low, i = start; k <= high; k += 2, i++, parent++, deletionsLeft--, insertionsLeft++) {
+      const left = trace[parent];
+      const right = trace[parent + 1];
       const del = left > 0 && left <= n ? left : -1;
       const ins = right - k <= m + 1 ? right - 1 : -1;
       let x = del >= ins ? del : ins;
@@ -294,26 +322,26 @@ function search(a, b, guide) {
       }
       if (nextLow > k) nextLow = k;
       nextHigh = k;
-      row[i] = x + 1;
-      if (x === n && y === m) return recover(trace, starts, n, m);
+      trace[i] = x + 1;
+      if (x === n && y === m) return recover(trace, starts, lows, d, n, m);
     }
-    previous = row;
+    next = after;
     previousLow = nextLow;
     previousHigh = nextHigh;
   }
   throw new Error('The edit search did not reach the final diagonal');
 }
 
-function recover(trace, starts, n, m) {
+function recover(trace, starts, lows, depth, n, m) {
   const changes = [];
   let group;
   let x = n;
   let y = m;
-  for (let d = trace.length - 1; d > 0; d--) {
+  for (let d = depth; d > 0; d--) {
     const k = x - y;
-    const index = (k - starts[d - 1] + 1) / 2;
-    const left = trace[d - 1][index];
-    const right = trace[d - 1][index + 1];
+    const index = starts[d - 1] + ((k - lows[d - 1] - 1) >> 1);
+    const left = trace[index];
+    const right = trace[index + 1];
     const canDelete = left > 0 && left <= n;
     const canInsert = right > 0 && right - k <= m + 1;
     const insert = canInsert && (!canDelete || right - 1 > left) ? 1 : 0;

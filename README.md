@@ -7,10 +7,15 @@
 A dependency-free Node 22 implementation of the line patch format for make.fun's
 “Diff two texts faster” bounty. It compares line IDs in a bounded Myers search
 and preserves the reference's deletion tie-break. A reverse search on the
-edit graph with forced lines removed gives a lower bound on the remaining
-edits. The forward search uses that bound to skip paths and builds each patch
-using the original line order and tie-break. Each invocation builds its own
-search state from its input.
+edit graph with forced lines removed gives the exact total edit distance and
+bounds the cost of individual suffixes. The forward search uses those bounds
+to skip paths and builds the patch with the original line order and tie-break.
+
+For locally aligned lines, the encoder reuses an ID only after comparing the
+complete line. Other lines use the same exact string lookup. Each invocation
+builds its own search state from its input. The forward trace uses a
+single growable typed array. The reverse pass reuses a read shared by
+adjacent diagonals.
 
 ## Run locally
 
