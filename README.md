@@ -11,11 +11,19 @@ edit graph with forced lines removed gives the exact total edit distance and
 bounds the cost of individual suffixes. The forward search uses those bounds
 to skip paths and builds the patch with the original line order and tie-break.
 
-For locally aligned lines, the encoder reuses an ID only after comparing the
-complete line. Other lines use the same exact string lookup. Each invocation
-builds its own search state from its input. The forward trace uses a
-single growable typed array. The reverse pass reuses a read shared by
-adjacent diagonals.
+The search first estimates its edit budget from nearby unique matches.
+If the local window is exhausted or the bound grows too loose, it uses
+the full monotone chain of unique matches. Both estimates preserve the
+forward search's original tie-break.
+
+The encoder uses a small fingerprint to locate candidate line IDs and
+compares full strings before reusing an ID. Dense hash collisions use an
+exact Map fallback. Patch assembly joins operation markers, text, and line
+endings in one pass. Each invocation builds its own search state from its
+input. The forward trace uses a
+single growable typed array. The reverse pass uses only the two neighboring
+diagonals of the preceding wave. Clipping at either end preserves the
+maximum progress reachable within the current edit budget.
 
 ## Run locally
 

@@ -58,6 +58,84 @@ function encode(oldText, newText, first, endOld, endNew) {
   return { a, b, oldPositions, newPositions };
 }
 
+// Fingerprints select a bucket. Only exact string equality selects an ID.
+function findBucket(token, tokens, first, table, mask) {
+  const n = token.length;
+  let key = n;
+  if (n !== 0) {
+    key ^= token.charCodeAt(n >>> 2) << 8;
+    key ^= token.charCodeAt(n >>> 1) << 16;
+    key ^= token.charCodeAt(n - 1 - (n >>> 3)) << 24;
+  }
+  const hash = Math.imul(key, 0x9e3779b1);
+  let at = (hash ^ (hash >>> 16)) & mask;
+  for (let probes = 0; probes < 32; probes++) {
+    const representative = table[at];
+    if (representative === 0 || tokens[first + representative - 1] === token) return at;
+    at = (at + 1) & mask;
+  }
+  return -1;
+}
+
+function encodeHashed(oldText, newText, first, endOld, endNew) {
+  const n = endOld - first;
+  if (n < 256 || n > 1_000_000) return encode(oldText, newText, first, endOld, endNew);
+  const capacity = 1 << (32 - Math.clz32(n * 2 - 1));
+  const table = new Uint32Array(capacity);
+  const mask = capacity - 1;
+  const a = new Int32Array(n + 1);
+  const b = new Int32Array(endNew - first + 1);
+  const oldPositions = new Int32Array(n + 1);
+  const newPositions = new Int32Array(n + 1);
+  const oldTokens = oldText.tokens;
+  const newTokens = newText.tokens;
+  for (let i = first; i < endOld; i++) {
+    const x = i - first;
+    if (i === oldText.bare) {
+      a[x] = -3;
+      continue;
+    }
+    const bucket = findBucket(oldTokens[i], oldTokens, first, table, mask);
+    if (bucket < 0) return encode(oldText, newText, first, endOld, endNew);
+    const representative = table[bucket];
+    if (representative === 0) {
+      const id = x + 1;
+      table[bucket] = x + 1;
+      a[x] = id;
+      oldPositions[id] = x + 1;
+    } else {
+      const id = representative;
+      a[x] = id;
+      oldPositions[id] = -1;
+    }
+  }
+  let oldGuess = first;
+  const oldLimit = oldText.bare < 0 ? endOld : Math.min(endOld, oldText.bare);
+  for (let j = first; j < endNew; j++) {
+    const y = j - first;
+    const token = newTokens[j];
+    if (j === newText.bare) {
+      b[y] = oldText.bare >= first && oldTokens[oldText.bare] === token ? -3 : 0;
+      continue;
+    }
+    let id;
+    if (oldGuess < oldLimit && oldTokens[oldGuess] === token) {
+      id = a[oldGuess - first];
+      oldGuess++;
+    } else {
+      const bucket = findBucket(token, oldTokens, first, table, mask);
+      if (bucket < 0 || table[bucket] === 0) continue;
+      id = table[bucket];
+      if (oldPositions[id] > 0) oldGuess = first + oldPositions[id];
+    }
+    b[y] = id;
+    newPositions[id] = newPositions[id] === 0 ? y + 1 : -1;
+  }
+  a[n] = -1;
+  b[b.length - 1] = -2;
+  return { a, b, oldPositions, newPositions };
+}
+
 function gapCost(a, b, x, y, endX, endY) {
   while (x < endX && y < endY && a[endX - 1] === b[endY - 1]) {
     endX--;
@@ -109,7 +187,7 @@ function gapCost(a, b, x, y, endX, endY) {
 
 // A monotone chain of unique matches gives a feasible path and an edit budget.
 // The budget bounds the search diagonals without prescribing any match.
-function editBudget(a, b, n, m, oldPositions, newPositions) {
+function fullBudget(a, b, n, m, oldPositions, newPositions) {
   const tails = new Int32Array(Math.min(n, m));
   const tailPositions = new Int32Array(tails.length);
   const previous = new Int32Array(n);
@@ -145,6 +223,53 @@ function editBudget(a, b, n, m, oldPositions, newPositions) {
     oldPositions,
     newPositions,
   };
+}
+
+function editBudget(a, b, n, m, oldPositions, newPositions) {
+  // The local monotone matches construct a valid upper bound. The
+  // canonical forward search independently selects the actual edits.
+  const lookahead = 96;
+  let x = 0;
+  let y = 0;
+  let cost = 0;
+  const costLimit = Math.max(256, (n + m) / 8);
+  for (;;) {
+    while (a[x] === b[y]) {
+      x++;
+      y++;
+    }
+    if (x === n || y === m) break;
+    if (cost > costLimit) return fullBudget(a, b, n, m, oldPositions, newPositions);
+    let best = lookahead;
+    let anchorX = -1;
+    let anchorY = -1;
+    for (let i = x; i < n && i - x < best; i++) {
+      const id = a[i];
+      if (id <= 0 || oldPositions[id] <= 0 || newPositions[id] <= 0) continue;
+      const j = newPositions[id] - 1;
+      const gap = i - x + j - y;
+      if (j >= y && gap < best) {
+        best = gap;
+        anchorX = i;
+        anchorY = j;
+      }
+    }
+    if (anchorX === -1) {
+      if (n - x + m - y <= lookahead) {
+        cost += gapCost(a, b, x, y, n, m);
+        x = n;
+        y = m;
+        break;
+      }
+      return fullBudget(a, b, n, m, oldPositions, newPositions);
+    }
+    cost += gapCost(a, b, x, y, anchorX, anchorY);
+    x = anchorX + 1;
+    y = anchorY + 1;
+  }
+  const budget = cost + n - x + m - y;
+  if (budget > costLimit) return fullBudget(a, b, n, m, oldPositions, newPositions);
+  return { budget, oldPositions, newPositions };
 }
 
 function forcedEdits(tokens, counterpart, minOffset, maxOffset) {
@@ -194,7 +319,8 @@ function reverseReachability(a, b, mustDelete, mustInsert, budget) {
   const neu = projectReversed(b, mustInsert, -2);
   const Position = n < 65535 ? Uint16Array : Uint32Array;
   // A flat row stores x + 1 for each diagonal and a zero at each edge.
-  // The zeros cover the adjacent diagonals and the two-wave carry.
+  // Clipping at either file end makes revisiting a point possible in
+  // two edits, so each wave needs only its immediate neighbors.
   const reachable = new Position(slots + (reducedBudget + 1) * 2);
   const lowAt = new Int32Array(reducedBudget + 1);
   const highAt = new Int32Array(reducedBudget + 1);
@@ -214,19 +340,13 @@ function reverseReachability(a, b, mustDelete, mustInsert, budget) {
     highAt[d] = high;
     startAt[d] = ++next;
     let parent = startAt[d - 1] + ((low - 1 - lowAt[d - 1]) >> 1);
-    // At depth one, only the last two untouched cells are read as carry.
-    let carry = d >= 2 ? startAt[d - 2] + ((low - lowAt[d - 2]) >> 1) : reachable.length - 2;
     let left = reachable[parent];
-    for (let k = low; k <= high; k += 2, parent++, carry++) {
+    for (let k = low; k <= high; k += 2, parent++) {
       const right = reachable[parent + 1];
       let x = left;
       if (right > x + 1) x = right - 1;
-      const earlier = reachable[carry];
-      if (earlier > x + 1) x = earlier - 1;
-      if (x < k) x = k;
-      if (x > n) x = n;
-      const boundY = m + k;
-      if (x > boundY) x = boundY;
+      const bound = k < goal ? m + k : n;
+      if (x > bound) x = bound;
       let y = x - k;
       while (old[x] === neu[y]) {
         x++;
@@ -393,13 +513,13 @@ function render(oldText, newText, changes, first) {
       const newAt = change.y + first;
       const endX = change.endX + first;
       const endY = change.endY + first;
-      for (; x < oldAt; x++) out.push('=' + a[x] + '\n');
+      for (; x < oldAt; x++) out.push('=', a[x], '\n');
       deleted += endX - oldAt;
       inserted += endY - newAt;
-      for (; x < endX; x++) out.push('-' + a[x] + (x === oldText.bare ? '\n%\n' : '\n'));
-      for (let t = newAt; t < endY; t++) out.push('+' + b[t] + (t === newText.bare ? '\n%\n' : '\n'));
+      for (; x < endX; x++) out.push('-', a[x], x === oldText.bare ? '\n%\n' : '\n');
+      for (let t = newAt; t < endY; t++) out.push('+', b[t], t === newText.bare ? '\n%\n' : '\n');
     }
-    for (; x < oldEnd; x++) out.push('=' + a[x] + (x === oldText.bare ? '\n%\n' : '\n'));
+    for (; x < oldEnd; x++) out.push('=', a[x], x === oldText.bare ? '\n%\n' : '\n');
   }
   out[0] = header(a.length, b.length, hunks, deleted, inserted);
   return out.join('');
@@ -435,7 +555,7 @@ export function run(input) {
   const middleNew = endY - first;
   const replacement = [{ x: 0, y: 0, endX: middleOld, endY: middleNew }];
   if (middleOld === 0 || middleNew === 0) return render(oldText, newText, replacement, first);
-  const encoded = encode(oldText, newText, first, endX, endY);
+  const encoded = encodeHashed(oldText, newText, first, endX, endY);
   if (!encoded.b.subarray(0, middleNew).some(id => id !== 0)) {
     return render(oldText, newText, replacement, first);
   }
